@@ -1,28 +1,27 @@
 {
     "Ping": [
         "1.1.1.1",
-        { "Target": "8.8.8.8", "Label": "Google DNS" },
-        "google.com"
+        "8.8.8.8",
+        { "Target": "google.com", "Label": "Google", "Tags": ["Internet"] }
     ],
     "TCP": [
         {
             "Target": "xkln.net",
+            "Port": [80, 443],
             "Label": "Blog",
-            "Port": [80, 443]
+            "Tags": ["Web"]
         },
         {
             "Target": "google.com",
-            "Port": [81, 443]
+            "Port": 81,
+            "ShouldBeReachable": false
         }
     ],
-    "DNS": {
-        "Server": "1.1.1.1",
-        "Targets": [
-            {
-                "Target": "resolver1.opendns.com",
-                "ShouldResolveTo": "208.67.222.222",
-                "Label": "OpenDNS Resolver"
-            }
-        ]
-    }
+    "HTTP": [
+        "https://xkln.net",
+        { "Url": "http://google.com", "ExpectedStatus": 301, "Tags": ["Internet", "Web"] }
+    ],
+    "TLS": [
+        { "Target": "xkln.net", "MinDaysValid": 14, "Tags": ["Web"] }
+    ]
 }
