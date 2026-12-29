@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+#Requires -Version 5.1
 
 <#
 .SYNOPSIS
@@ -25,18 +25,15 @@ A file made with -SaveBaseline. Only differences from it are shown.
 Run one cycle, save the results to this new file, and exit.
 .PARAMETER LogPath
 Append every result to this .csv or .jsonl (one JSON object per line) file.
-.PARAMETER ThrottleLimit
-How many checks to run at the same time.
 .EXAMPLE
 .\Run.ps1 -SaveBaseline before.json
 .\Run.ps1 -Baseline before.json -Loop -ChangesOnly -LogPath upgrade.csv
 #>
 [CmdletBinding(DefaultParameterSetName = 'Watch')]
 param(
-    [string]$TargetsFile = (Join-Path $PSScriptRoot 'targets.json'),
+    [string]$TargetsFile,
     [string[]]$Tag,
     [ValidatePattern('\.(csv|jsonl)$')][string]$LogPath,
-    [ValidateRange(1, 256)][int]$ThrottleLimit = 32,
 
     [Parameter(ParameterSetName = 'Watch')][switch]$Loop,
     [Parameter(ParameterSetName = 'Watch')][ValidateRange(1, 86400)][int]$IntervalSeconds = 10,
@@ -47,6 +44,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# Set here because Windows PowerShell doesn't always have $PSScriptRoot in parameter defaults.
+if (-not $TargetsFile) { $TargetsFile = Join-Path $PSScriptRoot 'targets.json' }
 
 function Write-CheckState {
     param($Result, [string]$Note)
@@ -54,7 +53,7 @@ function Write-CheckState {
     $Words = if ($Result.Type -ne 'TLS' -and $Result.ShouldBeReachable) { 'UP', 'DOWN' } else { 'OK', 'FAIL' }
     $Text = '{0:HH:mm:ss}  {1,-4}  {2,-4}  {3} - {4}{5}' -f $Result.Timestamp, $Words[[int](-not $Result.Success)],
         $Result.Type, $Result.Label, $Result.Detail, $Note
-    Write-Host $Text -ForegroundColor ($Result.Success ? 'Green' : 'Red')
+    Write-Host $Text -ForegroundColor $(if ($Result.Success) { 'Green' } else { 'Red' })
 }
 
 function Format-Duration {
@@ -78,7 +77,7 @@ try {
     # Baseline state by check ID: $true if the check passed.
     $Before = @{}
     if ($Baseline) {
-        foreach ($Item in (Get-Content -LiteralPath $Baseline -Raw | ConvertFrom-Json)) {
+        foreach ($Item in (Get-Content -LiteralPath $Baseline -Raw -Encoding UTF8 | ConvertFrom-Json)) {
             if (-not $Item.Id -or $Item.Success -isnot [bool]) { throw "'$Baseline' is not a baseline file." }
             $Before[$Item.Id] = $Item.Success
         }
@@ -99,15 +98,15 @@ try {
     $FirstCycle = $true
 
     while ($true) {
-        $Results = @(Invoke-ConnectivityCheck -Check $Checks -ThrottleLimit $ThrottleLimit)
+        $Results = @($Checks | ForEach-Object { Test-ConnectivityTarget $_ })
         $Failed = @($Results | Where-Object { -not $_.Success })
 
         if ($LogPath) {
             $Results | Select-Object @{ n = 'Timestamp'; e = { $_.Timestamp.ToString('o') } }, Type, Label, Address,
                 Success, LatencyMs, Detail, @{ n = 'Tags'; e = { $_.Tags -join ';' } } | ForEach-Object { $Unlogged.Add($_) }
             try {
-                if ($LogPath -like '*.csv') { $Unlogged | Export-Csv -LiteralPath $LogPath -Append }
-                else { $Unlogged | ForEach-Object { $_ | ConvertTo-Json -Compress } | Add-Content -LiteralPath $LogPath }
+                if ($LogPath -like '*.csv') { $Unlogged | Export-Csv -LiteralPath $LogPath -Append -NoTypeInformation -Encoding UTF8 }
+                else { $Unlogged | ForEach-Object { $_ | ConvertTo-Json -Compress } | Add-Content -LiteralPath $LogPath -Encoding UTF8 }
                 $Unlogged.Clear()
             }
             catch {
@@ -118,7 +117,7 @@ try {
         }
 
         if ($SaveBaseline) {
-            ConvertTo-Json @($Results | Select-Object Id, Success, Detail, Timestamp) | Set-Content -LiteralPath $SaveBaseline
+            ConvertTo-Json @($Results | Select-Object Id, Success, Detail) | Set-Content -LiteralPath $SaveBaseline -Encoding UTF8
             Write-Host "Saved $($Results.Count) results to '$SaveBaseline' ($($Failed.Count) failing)."
             $Failed | ForEach-Object { Write-CheckState $_ }
             exit 0
@@ -130,7 +129,7 @@ try {
             }
             foreach ($Result in $Results) {
                 # A check that hasn't been seen before is only worth mentioning if it fails.
-                if ($Result.Success -ne ($Previous[$Result.Id] ?? $true)) {
+                if ($Result.Success -ne ($Previous[$Result.Id] -ne $false)) {
                     $Since = $FailingSince[$Result.Id]
                     $Note = if ($Result.Success -and $Since) { " (failed for $(Format-Duration ($Result.Timestamp - $Since)))" }
                     Write-CheckState $Result $Note
@@ -138,7 +137,7 @@ try {
             }
         }
         elseif ($Baseline) {
-            $Different = @($Results | Where-Object { $_.Success -ne ($Before[$_.Id] ?? $true) })
+            $Different = @($Results | Where-Object { $_.Success -ne ($Before[$_.Id] -ne $false) })
             $Known = @($Failed | Where-Object { $Before[$_.Id] -eq $false })
             Write-Host ('{0:HH:mm:ss}  {1} of {2} checks differ from the baseline. {3} still failing as before.' -f
                 (Get-Date), $Different.Count, $Results.Count, $Known.Count)
@@ -149,12 +148,12 @@ try {
             Write-Host "$(Get-Date)`n"
             $Container = New-PesterContainer -Path (Join-Path $PSScriptRoot 'Connectivity.Tests.ps1') -Data @{ Results = $Results }
             Invoke-Pester -Container $Container -Output Detailed
-            Write-Host "`n$('─' * 100)`n"
+            Write-Host "`n$('-' * 100)`n"
         }
 
         if (-not $Loop) {
             $NewFailures = @($Failed | Where-Object { $Before[$_.Id] -ne $false })
-            exit ($NewFailures ? 1 : 0)
+            exit [int]($NewFailures.Count -gt 0)
         }
 
         $Previous = @{}

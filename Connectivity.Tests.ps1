@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+#Requires -Version 5.1
 #Requires -Modules @{ ModuleName = 'Pester'; ModuleVersion = '5.2.0' }
 
 param(
@@ -8,11 +8,11 @@ param(
     [object[]]$Results
 )
 
-# The checks run during discovery, in parallel, because Pester runs tests one at a time.
+# The checks run during discovery so that their results can be shown in the test names.
 BeforeDiscovery {
     if (-not $Results) {
         Import-Module (Join-Path $PSScriptRoot 'InfrastructureValidation.psm1')
-        $Results = Invoke-ConnectivityCheck -Check (Import-ConnectivityTarget -Path $TargetsFile -Tag $Tag)
+        $Results = Import-ConnectivityTarget -Path $TargetsFile -Tag $Tag | ForEach-Object { Test-ConnectivityTarget $_ }
     }
 
     $Groups = foreach ($Type in ($Results.Type | Select-Object -Unique)) {

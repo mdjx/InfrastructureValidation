@@ -1,4 +1,8 @@
-#Requires -Version 7.0
+#Requires -Version 5.1
+
+Add-Type -AssemblyName System.Net.Http
+# Windows PowerShell can default to outdated TLS versions, so let Windows choose instead.
+[System.Net.ServicePointManager]::SecurityProtocol = 'SystemDefault'
 
 # The first property of each type is its shorthand: a plain string in the targets file sets that property.
 $CheckTypes = [ordered]@{
@@ -8,6 +12,11 @@ $CheckTypes = [ordered]@{
     TLS  = @{ TimeoutMs = 5000; Properties = 'Target', 'Port', 'MinDaysValid' }
 }
 $CommonProperties = 'Label', 'Tags', 'TimeoutMs'
+
+function Get-FirstValue {
+    # Returns the first argument that isn't null.
+    foreach ($Value in $args) { if ($null -ne $Value) { return $Value } }
+}
 
 function Import-ConnectivityTarget {
     <#
@@ -24,7 +33,7 @@ function Import-ConnectivityTarget {
     )
 
     try {
-        $Config = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        $Config = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
     }
     catch {
         throw "Could not read targets file '$Path': $($_.Exception.Message)"
@@ -53,12 +62,12 @@ function Import-ConnectivityTarget {
                 if ($null -ne $Entry.$Flag -and $Entry.$Flag -isnot [bool]) { throw "'$Flag' must be true or false in $Where." }
             }
 
-            $TimeoutMs = $Entry.TimeoutMs ?? $Config.TimeoutMs.$Type ?? $CheckTypes[$Type].TimeoutMs
+            $TimeoutMs = Get-FirstValue $Entry.TimeoutMs $Config.TimeoutMs.$Type $CheckTypes[$Type].TimeoutMs
             if ($TimeoutMs -isnot [ValueType] -or $TimeoutMs -lt 1) { throw "'TimeoutMs' must be a positive number for $Where." }
 
             $Ports = @($null)
             if ($Type -in 'TCP', 'TLS') {
-                $Ports = @($Entry.Port ?? $(if ($Type -eq 'TLS') { 443 }))
+                $Ports = @(Get-FirstValue $Entry.Port $(if ($Type -eq 'TLS') { 443 }))
                 if (-not $Ports) { throw "Missing 'Port' in $Where." }
                 foreach ($Port in $Ports) {
                     if (($Port -as [int]) -notin 1..65535) { throw "'Port' must be between 1 and 65535 in $Where." }
@@ -85,10 +94,10 @@ function Import-ConnectivityTarget {
                     Target               = $Entry.Target
                     Port                 = $Port
                     Url                  = $Entry.Url
-                    ShouldBeReachable    = $Entry.ShouldBeReachable ?? $true
-                    ExpectedStatus       = @($Entry.ExpectedStatus ?? (200..299))
-                    SkipCertificateCheck = $Entry.SkipCertificateCheck ?? $false
-                    MinDaysValid         = $Entry.MinDaysValid ?? 14
+                    ShouldBeReachable    = Get-FirstValue $Entry.ShouldBeReachable $true
+                    ExpectedStatus       = @(Get-FirstValue $Entry.ExpectedStatus (200..299))
+                    SkipCertificateCheck = Get-FirstValue $Entry.SkipCertificateCheck $false
+                    MinDaysValid         = Get-FirstValue $Entry.MinDaysValid 14
                     TimeoutMs            = [int]$TimeoutMs
                     Tags                 = @($Entry.Tags | Where-Object { $_ })
                 }
@@ -108,9 +117,12 @@ function Import-ConnectivityTarget {
 }
 
 function Test-ConnectivityTarget {
-    # Runs one check and never throws. It is copied into parallel runspaces by Invoke-ConnectivityCheck, so it
-    # must not rely on anything else in this module.
-    param($Check)
+    <#
+    .SYNOPSIS
+    Runs one check and returns its result. Problems are reported as a failed result rather than thrown.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$Check)
 
     $TimeoutMs = $Check.TimeoutMs
     $Success = $false
@@ -185,12 +197,18 @@ function Test-ConnectivityTarget {
                 # Follow redirects unless a redirect is itself the expected answer.
                 $Handler.AllowAutoRedirect = -not ($Check.ExpectedStatus | Where-Object { $_ -in 300..399 })
                 if ($Check.SkipCertificateCheck) {
-                    $Handler.ServerCertificateCustomValidationCallback = [System.Net.Http.HttpClientHandler]::DangerousAcceptAnyServerCertificateValidator
+                    # Compiled to a .NET function that returns true, because .NET calls this on a thread where
+                    # script blocks can't run.
+                    $Signature = [Func[System.Net.Http.HttpRequestMessage, System.Security.Cryptography.X509Certificates.X509Certificate2, System.Security.Cryptography.X509Certificates.X509Chain, System.Net.Security.SslPolicyErrors, bool]]
+                    $Parameters = $Signature.GenericTypeArguments[0..3] | ForEach-Object { [System.Linq.Expressions.Expression]::Parameter($_) }
+                    $AlwaysTrue = [System.Linq.Expressions.Expression]::Constant($true)
+                    $Handler.ServerCertificateCustomValidationCallback = [System.Linq.Expressions.Expression]::Lambda($Signature, $AlwaysTrue, [System.Linq.Expressions.ParameterExpression[]]$Parameters).Compile()
                 }
                 $Http = [System.Net.Http.HttpClient]::new($Handler)
                 $Disposables.Add($Http)
                 $Http.Timeout = [timespan]::FromMilliseconds($TimeoutMs)
                 $Http.DefaultRequestHeaders.UserAgent.ParseAdd('connectivity-check/1.0')
+                $Http.DefaultRequestHeaders.ConnectionClose = $true
                 $Response = $Http.GetAsync($Check.Url, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
                 $Disposables.Add($Response)
                 $LatencyMs = $Timer.ElapsedMilliseconds
@@ -225,25 +243,4 @@ function Test-ConnectivityTarget {
     }
 }
 
-function Invoke-ConnectivityCheck {
-    <#
-    .SYNOPSIS
-    Runs checks in parallel and returns their results in the order the checks were given.
-    #>
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)][object[]]$Check,
-        [ValidateRange(1, 256)][int]$ThrottleLimit = 32
-    )
-
-    $Definition = ${function:Test-ConnectivityTarget}.ToString()
-    $Results = @{}
-    $Check | ForEach-Object -ThrottleLimit $ThrottleLimit -Parallel {
-        ${function:Test-ConnectivityTarget} = $using:Definition
-        Test-ConnectivityTarget $_
-    } | ForEach-Object { $Results[$_.Id] = $_ }
-
-    foreach ($Item in $Check) { $Results[$Item.Id] }
-}
-
-Export-ModuleMember -Function Import-ConnectivityTarget, Invoke-ConnectivityCheck
+Export-ModuleMember -Function Import-ConnectivityTarget, Test-ConnectivityTarget

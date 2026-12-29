@@ -1,6 +1,6 @@
 # Infrastructure Validation with Pester
 
-This small tool allows various infrastructure targets to be defined in a json file, which are then tested in parallel, with the results shown through Pester.
+This small tool allows various infrastructure targets to be defined in a json file, which are then tested, with the results shown through Pester.
 
 Supported types of checks are ping, TCP ports, HTTP status, and TLS certificate expiry.
 
@@ -8,7 +8,7 @@ I've used this when making infrastructure or system changes (such as switch or r
 
 ## Requirements
 
-- PowerShell 7
+- Windows PowerShell 5.1 or PowerShell 7
 - Pester 5.2 or later, only needed for the default view. See https://pester.dev/docs/introduction/installation, or on Windows:
 
 ```powershell
@@ -29,7 +29,6 @@ Clone the repository, define your own json file or copy `targets.example.json` t
 | `-SaveBaseline` | Run once and save the results to a new file. |
 | `-Baseline` | Only show differences from a saved baseline. |
 | `-LogPath` | Append every result to a `.csv` or `.jsonl` file. |
-| `-ThrottleLimit` | How many checks to run at the same time. Defaults to 32. |
 
 ### Validating a change
 
